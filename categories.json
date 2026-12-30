@@ -14,6 +14,27 @@
       "directoryId": "minimind",
       "description": "从神经网络基础到 MiniMind 训练、微调与推理部署的 63 课精讲。",
       "order": 1
+    },
+    {
+      "name": "Agent 智能体开发",
+      "slug": "agent-development",
+      "directoryId": "agent-development",
+      "description": "从模型调用、工具、LangGraph、MCP 到 RAG、记忆和生产实践。",
+      "order": 2
+    },
+    {
+      "name": "前端、全栈与跨端",
+      "slug": "web-development",
+      "directoryId": "web-development",
+      "description": "Vue、React、NestJS、Electron、Flutter 的入门实战与工程知识。",
+      "order": 3
+    },
+    {
+      "name": "STM32 嵌入式开发",
+      "slug": "embedded-development",
+      "directoryId": "embedded-development",
+      "description": "单片机基础、外设驱动、桌面机械臂和教学小车实战。",
+      "order": 4
     }
   ]
 }
