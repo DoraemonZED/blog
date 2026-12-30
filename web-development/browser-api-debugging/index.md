@@ -1,7 +1,7 @@
 ---
 title: "工程笔记｜前端接口失败，先查 CORS 还是 Nginx？"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:38:58Z"
+updatedAt: "2026-12-30T05:18:14Z"
 author: "Admin"
 summary: "从浏览器到反向代理、后端、数据库逐层分析请求，区分跨域、401、403、404、502 和超时。"
 tags: "HTTP,CORS,Nginx,前端联调,排障"
@@ -39,7 +39,7 @@ API 联调经常遇到这种情况：NestJS 的 curl 可以正常返回，页面
 - Timing 卡在连接、等待首字节还是下载？
 - 请求 ID 能否与服务端日志对应？
 
-然后独立请求同一个接口，用于区分浏览器限制与后端故障。以下命令针对 [NestJS 任务 API](/blog/web-development/nest-task-api) 本地示例。
+然后独立请求同一个接口，区分浏览器限制与后端故障。以下命令针对 [NestJS 任务 API](/blog/web-development/nest-task-api) 本地示例。
 
 ```bash
 curl -i http://127.0.0.1:3000/api/tasks
@@ -133,7 +133,53 @@ await fetch('https://api.example.com/api/tasks', {
 
 前端看到的笼统错误与根因并不一一对应。不要只在 UI 层显示一个 toast 就结束：保留请求 ID、HTTP 状态，必要时关联服务端结构化日志。日志需屏蔽密码、令牌、完整 Cookie、敏感响应体。
 
-## 6. 实验：只修改一个变量
+## 6. 用两次请求定位问题，而不是连续改配置
+
+### 场景 A：后端 200，浏览器报 CORS
+
+假设直接访问 API 返回 200，但 Network 中 POST 前有一条 OPTIONS 401，请先原样复现预检：
+
+```bash
+curl -i -X OPTIONS http://127.0.0.1:3000/api/tasks \
+  -H 'Origin: http://localhost:5173' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type,authorization'
+```
+
+如果预检经过认证中间件被拒绝，实际 POST 尚未发送。应在正确的入口为允许的 Origin、方法和请求头处理预检，让实际请求继续进入正常身份校验。不要把「允许预检」误解为「允许匿名 POST」。再次检查 Network，预检通常应是 2xx，响应的 Allow-Origin、Allow-Methods、Allow-Headers 应匹配请求。在动态返回不同允许来源的场景还应正确设置 `Vary: Origin`，防止缓存混用不同来源响应。
+
+反过来，如果 OPTIONS 已通过、POST 确实 401，就应排查实际凭据，而不是继续改 CORS。
+
+### 场景 B：浏览器 502，直接 curl 后端 200
+
+在练习机里依次比较同一个路径：
+
+```bash
+# 直达后端
+curl -i http://127.0.0.1:3000/api/tasks
+# 经过使用示例 server_name 的本地 Nginx
+curl -i --resolve example.test:80:127.0.0.1 http://example.test/api/tasks
+```
+
+若直达后端成功但代理失败，再从 Nginx 运行所在的实际网络环境尝试访问上游。Docker 中需要检查服务名解析及容器端口，不能拿宿主机 curl 成功作为容器内网络畅通的证明。
+
+为便于定位，可以在 Nginx 的 http 上下文定义自有日志格式，在对应 server 中启用：
+
+```nginx
+# http 上下文
+log_format api_debug 'id=$request_id status=$status '
+    'upstream=$upstream_addr upstream_status=$upstream_status '
+    'rt=$request_time urt=$upstream_response_time';
+
+# server 块中：按需调整实际日志路径
+access_log /var/log/nginx/task-api-access.log api_debug;
+# location /api/ 中
+proxy_set_header X-Request-ID $request_id;
+```
+
+这里没有记录请求体、参数或 Cookie。请求 502 时，upstream_addr 可以帮助发现目标地址错误；出现 504 且 upstream_response_time 较长时，应继续查上游服务耗时、数据库或外部依赖。记录日志后再做一次对照请求，并在后端日志中添加同一 request ID 关联请求。
+
+## 7. 实验：只修改一个变量
 
 1. 启动后端，再直接请求验证 200。
 2. 启动前端，从 /api/tasks 经 Vite proxy 请求。

@@ -1,7 +1,7 @@
 ---
 title: "STM32 入门 01｜从 MCU 到第一个能闪烁的 LED"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:39:38Z"
+updatedAt: "2026-12-30T05:17:57Z"
 author: "Admin"
 summary: "从 MCU、时钟与固件的关系出发，用 NUCLEO-F401RE、CubeMX、CubeIDE 和 HAL 完成第一份程序。"
 tags: "STM32,CubeMX,CubeIDE,C语言,入门"
@@ -23,6 +23,18 @@ Java 程序依赖 JVM、操作系统和应用框架。STM32 是带有 CPU、Flas
 | RCC | 选择时钟源并控制外设时钟 | 时钟与资源开关 |
 | NVIC | 管理中断优先级 | 事件调度（硬件实现） |
 | HAL | ST 提供的硬件抽象函数 | 驱动层 API |
+
+### MCU 如何找到代码？
+
+F401RE 正常从内部 Flash 启动（BOOT0 低）：地址 0x08000000 的 Flash 在启动空间 0x00000000 有别名。处理器从向量表取得初始栈指针、复位处理函数地址；启动代码在调用 main 前初始化 C 运行环境，把有初值的全局变量（.data）从 Flash 复制到 SRAM，把零初值区（.bss）清零。SRAM 起始地址为 0x20000000。复位会重走初始化过程，断电并不擦除 Flash。
+
+例如 static int count = 5; 会占 SRAM 中的运行空间和 Flash 中的初值空间；static int flag; 则运行时在 SRAM 置零。程序代码一般存放 Flash。链接脚本定义这些区段的位置，而不是由 C 语言本身指定。
+
+### 时钟和引脚是硬件资源
+
+HSI 是内部 RC 振荡器，HSE 是外部时钟来源，PLL 可从时钟源生成另一频率；SYSCLK 是系统时钟，经过 AHB/APB 分频后才到不同总线和外设。外设即使配置正确，也要开启其 RCC 时钟门控。后续文章统一使用 HSI 16 MHz，不追求最高主频。
+
+同一个封装引脚可能同时标注 PA5、SPI1_SCK、TIM2_CH1 等备选功能。CubeMX 的 Pinout 负责选择当前功能（GPIO 或某个 AF 复用），不是这些功能始终同时输出。以本板为例，Arduino 排针 D13 连接 PA5，板载绿灯也连此处；改成 SPI 会改变绿灯观察到的信号。
 
 ## 1. 准备软件和硬件
 
@@ -54,7 +66,17 @@ Blink/
 └── STM32F401RETX_FLASH.ld # 链接布局，文件名可能因生成配置变化
 ~~~
 
-CubeMX 再生代码时会重写生成区域。修改放进 USER CODE BEGIN/END 标记之间，或者新建自己的 .c/.h 文件，务必用 Git 留下 .ioc 和源码。
+CubeMX 再生代码时会重写生成区域。修改放进 USER CODE BEGIN/END 标记之间，或者新建自己的 .c/.h 文件，务必用 Git 留下 .ioc、源码及构建配置。能看到 startup_stm32f401xe.s（名称可能有变化）及链接脚本，是因为生成器还负责准备启动与内存布局，并不只生成 main 函数。
+
+构建、下载、启动是三件事：
+
+| 阶段 | 实际发生的事 |
+|---|---|
+| 编译与链接 | C 源文件被交叉编译为 ARM 指令，链接成 ELF，包含地址、符号和调试信息 |
+| 固件下载 | 调试器通过 ST-LINK 和 SWD 将 ELF 的可加载段写入 Flash；若启用对应生成选项，也可导出 HEX 或 BIN |
+| 复位运行 | CPU 按向量表启动；脱离 IDE 后按板载 RESET，Flash 中的程序仍可以执行 |
+
+检查 Build Console：除了报错，还要关注 Flash 与 RAM 占用（.data 同时占初始化镜像与运行空间）；不必手工执行系统自带的 x86 或 ARM64 C 编译器。
 
 ## 4. 编写闪灯程序
 
@@ -71,7 +93,7 @@ PA5 是板上的 LD2 绿色 LED，HAL_GPIO_TogglePin 每次翻转电平，HAL_De
 
 ## 5. 用调试器理解程序
 
-在 HAL_GPIO_TogglePin 一行打断点，按 Resume，观察执行停下，再用 Step Over 连续两次查看行为。切换 Registers 或 SFR 窗口看 GPIOA 的输出寄存器 ODR：位 5 对应 PA5。GPIO 调用不是向网络 API 请求服务，而是最终访问硬件映射寄存器。
+在 HAL_GPIO_TogglePin 一行打断点，按 Resume，观察执行停下，再用 Step Over 连续两次查看行为。切换 Registers 或 SFR 窗口看 GPIOA 的输出寄存器 ODR：位 5 对应 PA5。GPIO 调用不是向网络 API 请求服务，而是最终访问硬件映射寄存器。实验完成后点击 Stop 结束调试，再按开发板黑色 RESET（不是 B1 按键），检查 LED 是否重新开始闪烁，区分“在调试器中运行”和“写进 Flash 自己启动”。若复位后不启动，检查 BOOT0 是否被拉高、是否烧录的是 Flash 目标工程。
 
 | 故障现象 | 优先检查 |
 |---|---|

@@ -1,7 +1,7 @@
 ---
 title: "Electron 实战｜安全 IPC 与本地 Markdown 笔记"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:38:58Z"
+updatedAt: "2026-12-30T05:18:14Z"
 author: "Admin"
 summary: "从主进程、渲染进程与 Preload 的职责出发，构建带原生文件对话框的最小桌面编辑器。"
 tags: "Electron,IPC,桌面开发,安全"
@@ -137,10 +137,23 @@ function createWindow() {
     },
   })
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  win.webContents.on('will-navigate', (event, url) => {
-    if (url !== trustedUrl) event.preventDefault()
+  win.webContents.on('will-navigate', event => {
+    if (event.url !== trustedUrl) event.preventDefault()
   })
-  win.loadFile(page)
+  win.webContents.on('will-prevent-unload', event => {
+    const stay = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      title: '关闭笔记',
+      message: '未保存的编辑可能丢失。',
+      buttons: ['继续编辑', '不保存并退出'],
+      defaultId: 0, cancelId: 0,
+    }) === 0
+    // 在此事件里 preventDefault 允许原先被阻止的 unload。
+    if (!stay) event.preventDefault()
+  })
+  win.loadFile(page).catch(error => {
+    console.error('页面加载失败', error.message)
+  })
   win.on('closed', () => { win = null })
 }
 
@@ -215,6 +228,12 @@ const saveButton = document.querySelector('#save')
 let dirty = false
 
 editor.addEventListener('input', () => { dirty = true })
+window.addEventListener('beforeunload', event => {
+  if (dirty) {
+    event.preventDefault()
+    event.returnValue = false
+  }
+})
 
 async function run(action) {
   openButton.disabled = saveButton.disabled = true
@@ -251,18 +270,41 @@ saveButton.addEventListener('click', () => run(async () => {
 
 ## 4. 实际请求过程
 
-点击「另存为」以后，Renderer 调用 Promise 方法，Preload 通过 invoke 发送消息，Main 验证发送者和内容并弹出系统对话框，用户选择路径后才执行写入，最后返回文件名。取消时返回 null，不把取消误报成失败。
+点击「另存为」以后，Preload 通过 invoke 发送消息，Main 完成检查、交互和写入，再返回 Promise 结果。取消时返回 null，不把取消误报成失败。
+
+![另存为 IPC 请求与响应时序](./ipc-sequence.svg)
+
+| IPC 形式 | 用途 |
+| --- | --- |
+| invoke + handle | 一次请求对应一次异步响应，例如保存文件 |
+| send + on | 单向通知，例如上报非敏感状态变化 |
+| webContents.send + ipcRenderer.on | 主进程向 UI 推送进度；订阅应移除回调 |
+
+IPC 参数会经序列化传递，传递普通数据而非 DOM、函数或文件句柄。主进程应捕获真实失败并将稳定的错误信息交给界面；不应把复杂 Error 对象、堆栈或敏感路径作为公共协议。本例的 handler 抛异常时，invoke 会 reject，UI 捕获后仍保持当前编辑内容。
+
+关闭窗口时，dirty 的 Renderer 请求阻止 unload，Main 再用原生对话框确认是否丢弃。选择继续编辑就保留窗口，不能在 Main 直接调用 destroy() 绕过这一步。强制结束进程或崩溃无法保证触发这些事件，因此还需要自动保存草稿或备份。
 
 ## 5. 真正发布还需要什么
 
-- 关窗未保存提醒：本例只保护切换文件，不保护直接关窗；正式版本在主进程维护或查询 dirty 状态，并处理关闭生命周期。
-- 原子写入：先写临时文件，再安全替换，处理磁盘空间不足与平台差异。
-- 包装、签名、公证、更新策略：先选 Electron Forge 或合适的构建工具，分别验证目标操作系统。
-- IPC 权限测试：错误类型、超长文本、未知通道、非顶层来源均应拒绝。
-- 保持 Chromium/Electron 补丁更新，不为了省事关闭 sandbox 和 contextIsolation。
+学习项目有了安全边界，不代表它已经能发给所有平台的用户。先在本地建立构建流程：
+
+```bash
+npm install --save-dev @electron-forge/cli
+npm exec --package=@electron-forge/cli -- electron-forge import
+npm run package
+npm run make
+```
+
+import 生成 Forge 配置和相关脚本；package 产生可以在目标平台运行的应用目录，make 才调用 Maker 生成安装包或 ZIP。应先检查 package.json 的 main 仍为 main.cjs；然后根据目标平台配置 macOS ZIP、Windows 安装器或 Linux 软件包。不同平台的签名、系统依赖及构建限制不同，不能默认在一台 Mac 上完整生成且验证所有平台产物。发布时分别在目标系统测试启动、原生对话框、IPC 及更新机制，并遵守 macOS 签名与公证、Windows 签名等要求。
+
+还有三项需要在生产版补齐：
+
+- 安全写入和草稿恢复：同目录临时文件写入、校验后替换，保留原文件恢复能力；处理没有权限和磁盘不足。
+- 文件对话框信任边界：限制项目所需的能力，不扩大为任意 shell、文件路径或网络请求。
+- IPC 权限回归测试：非顶层来源、超长内容、错误类型及未知通道应拒绝。
 
 ## 6. 验收练习
 
-打开普通文本、编辑并另存、取消保存、打开超过 1 MB 文件、打开非 UTF-8 文件、尝试不同后缀；应分别得到正确反馈。不要用重要文件测试覆盖，先在临时目录创建小样例。
+打开普通文本、编辑并另存、取消保存、打开超过 1 MB 文件、打开非 UTF-8 文件、尝试不同后缀；应分别得到正确反馈。编辑后关闭窗口，分别选择继续编辑与退出；确认继续编辑不会清空文本。可在本地 DevTools 确认 `typeof window.require === 'undefined'`，且 `Object.keys(window.notes)` 只有两个显式能力。不要用重要文件测试覆盖，先在临时目录创建样例。
 
-参考：[Electron IPC](https://www.electronjs.org/docs/latest/tutorial/ipc)、[Context Isolation](https://www.electronjs.org/docs/latest/tutorial/context-isolation)、[Security](https://www.electronjs.org/docs/latest/tutorial/security)、[Electron Forge](https://www.electronforge.io/)。
+参考：[Electron IPC](https://www.electronjs.org/docs/latest/tutorial/ipc)、[Context Isolation](https://www.electronjs.org/docs/latest/tutorial/context-isolation)、[Security](https://www.electronjs.org/docs/latest/tutorial/security)、[webContents 生命周期](https://www.electronjs.org/docs/latest/api/web-contents)、[Electron Forge 导入项目](https://www.electronforge.io/import-existing-project)。

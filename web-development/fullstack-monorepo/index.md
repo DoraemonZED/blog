@@ -1,7 +1,7 @@
 ---
 title: "工程笔记｜Vue / React 与 NestJS 共享代码的 Monorepo"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:38:58Z"
+updatedAt: "2026-12-30T05:18:14Z"
 author: "Admin"
 summary: "用 pnpm workspace 搭建可共享类型与纯函数的全栈仓库，理解 ESM、CJS、包边界与部署路径。"
 tags: "Monorepo,pnpm,TypeScript,ESM,CJS,全栈架构"
@@ -225,7 +225,39 @@ pnpm --filter @tasks/api start:dev
 pnpm --filter @tasks/web dev
 ```
 
-初次及公共包修改后都需重新构建 contracts，因为入口指向 dist，而不是 TS 源文件。实际工程可加入 build/watch 编排工具，避免依赖在改动时不同步。
+初次及公共包修改后都需重新构建 contracts，因为入口指向 dist，而不是 TS 源文件。双入口方案还可以在完成首次 build 后，在两个额外终端分别启动增量监听：
+
+```bash
+# 终端 A
+pnpm --filter @tasks/contracts exec tsc -p tsconfig.esm.json --watch
+# 终端 B
+pnpm --filter @tasks/contracts exec tsc -p tsconfig.cjs.json --watch
+```
+
+首次 build 写入的 dist/cjs/package.json 必须保留。若 dist 被删除、脚本改变或发生构建错误，先停止监听并重新完整构建。线上 CI 仍应执行干净的完整构建，而不是使用这两个常驻进程的产物。
+
+### 导入失败时，逐层验证包解析
+
+| 报错 | 优先确认 |
+| --- | --- |
+| Cannot find module '@tasks/contracts' | workspace 发现是否正常、消费者是否声明直接依赖 |
+| Cannot find declaration file / TS2307 | exports.types 路径和 .d.ts 是否真的存在 |
+| ERR_REQUIRE_ESM / require is not defined | CJS 消费者是否选中 require 入口，输出格式与 package.json type 是否一致 |
+| 本地 dev 成功但线上找不到包 | 发布产物是否包含工作区运行时依赖，软链接目标是否和部署包一起存在 |
+| 改源码页面没有变化 | contracts 的 dist 是否更新，前端是否仍使用旧预构建 |
+
+在根目录执行：
+
+```bash
+pnpm --filter @tasks/web why @tasks/contracts
+pnpm --filter @tasks/api exec node -p "require.resolve('@tasks/contracts')"
+pnpm --filter @tasks/contracts build
+pnpm --filter @tasks/web build
+```
+
+前两条分别检查前端依赖边及 CJS 实际解析路径。IDE 能找到 TS 源码不是运行成功的证明；`paths` 别名可能仅帮助 TypeScript 解析类型，不会自动让 Node.js 找到对应运行文件。共享工作区包的 exports 是运行时边界，不能用任意跨包相对路径绕过它。
+
+Vite 开发时会区别处理链接的 workspace 依赖与普通 npm 包，默认将符合条件的链接 ESM 包当成源码分析。若确认生成文件已更新、重启仍出现缓存问题，可尝试 `pnpm --filter @tasks/web dev --force` 重新预构建依赖。不要把清缓存当作每次构建的固定步骤。
 
 ## 6. 环境变量和部署
 
@@ -234,7 +266,7 @@ Vite 中以 VITE_ 开头、暴露给客户端的环境变量可被写入打包�
 构建与部署拆分：
 
 - Web：构建生成静态 dist，交给 Nginx。
-- API：构建 Nest 应用，打包运行时依赖及 contracts 产物，启动 Node 服务。
+- API：构建 Nest 应用，打包运行时依赖及 contracts 产物，启动 Node 服务。不能只把 apps/api/dist 复制到另一台机器，因为运行时仍要解析 @tasks/contracts。可在目标系统按同一 lockfile 安装生产依赖、提前构建共享包，或构造包含完整运行时依赖的独立镜像，再从这个镜像直接启动验证。
 - Contracts：仅作为依赖，不需要单独运行服务。
 - SQLite/PostgreSQL 等数据：独立持久化与备份，不在部署时重置。
 
@@ -242,4 +274,4 @@ CI 可按变更范围构建受影响的依赖和消费者。初学阶段从完�
 
 最终验收：修改公共类型后，两端编译能及时发现不一致；检查前端构建中是否意外引用 Node 专属模块或敏感配置；用部署产物独立启动 API，避免只在 monorepo 源码环境里能运行。
 
-参考：[pnpm Workspaces](https://pnpm.io/workspaces)、[pnpm Filtering](https://pnpm.io/filtering)、[Node.js Packages](https://nodejs.org/api/packages.html)、[Vite Env and Mode](https://vite.dev/guide/env-and-mode)。
+参考：[pnpm Workspaces](https://pnpm.io/workspaces)、[pnpm Filtering](https://pnpm.io/filtering)、[Node.js Packages](https://nodejs.org/api/packages.html)、[Vite Env and Mode](https://vite.dev/guide/env-and-mode)、[Dependency Pre-Bundling](https://vite.dev/guide/dep-pre-bundling)。

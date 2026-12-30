@@ -1,7 +1,7 @@
 ---
 title: "LangChain 实战：从两个 Python 函数构建订单客服 Agent"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:32:52Z"
+updatedAt: "2026-12-30T05:19:08Z"
 author: "Admin"
 summary: "使用 create_agent 连接支持工具调用的模型，查看消息轨迹与真实工具回执。"
 tags: "LangChain,Python,Agent,工具调用"
@@ -34,23 +34,29 @@ Python 读环境变量；Windows PowerShell 可使用 `$env:AGENT_MODEL = 'opena
 import os
 import re
 from langchain.agents import create_agent
-from langchain.tools import tool
+from dataclasses import dataclass
+from langchain.tools import tool, ToolRuntime
 
 ORDERS = {"O100": {"owner": "C01", "sku": "KB01",
                   "status": "shipped"}}
 STOCK = {"KB01": 8}
-# 仅此离线教学场景固定身份，真实服务从认证上下文获得
-AUTHENTICATED_USER = "C01"
+# 身份从运行时注入，不接受模型生成的 user_id
+@dataclass(frozen=True)
+class Context:
+    user_id: str
 
-@tool
-def get_order(order_id: str) -> dict:
-    """查询当前登录用户的订单，返回 SKU 和发货状态。"""
+def lookup_authorized_order(user_id, order_id):
     if not re.fullmatch(r"O\d{3}", order_id):
         return {"error": "订单号格式不正确"}
     order = ORDERS.get(order_id)
-    if not order or order["owner"] != AUTHENTICATED_USER:
+    if not order or order["owner"] != user_id:
         return {"error": "订单不可见"}
     return {"sku": order["sku"], "status": order["status"]}
+
+@tool
+def get_order(order_id: str, runtime: ToolRuntime[Context]) -> dict:
+    """查询当前登录用户的订单，返回 SKU 和发货状态。"""
+    return lookup_authorized_order(runtime.context.user_id, order_id)
 
 @tool
 def get_stock(sku: str) -> dict:
@@ -62,6 +68,7 @@ def get_stock(sku: str) -> dict:
 agent = create_agent(
     model=os.environ["AGENT_MODEL"],
     tools=[get_order, get_stock],
+    context_schema=Context,
     system_prompt=(
         "你是订单客服。订单及实时库存只能依据工具结果。"
         "查询不到就说明原因；不能执行退款或补发。"
@@ -73,30 +80,50 @@ result = agent.invoke({
         "role": "user",
         "content": "订单 O100 的商品还有库存吗？"
     }]
-}, config={"recursion_limit": 12})
+}, config={"recursion_limit": 12}, context=Context(user_id="C01"))
 
 for message in result["messages"]:
     print(message.type, message.content)
     if getattr(message, "tool_calls", None):
         print("tool_calls:", message.tool_calls)
+    if getattr(message, "tool_call_id", None):
+        print("matched_call_id:", message.tool_call_id)
+    if getattr(message, "usage_metadata", None):
+        print("usage:", message.usage_metadata)
 ```
 
 运行 `python agent.py`。理想的轨迹是 human → ai 带工具请求 → tool → ai 带另一工具请求 → tool → ai 最终答复。模型生成的具体自然语言、调用组合与顺序并不保证完全一致；但依赖 SKU 的调用必须基于可靠数据。期望答案依据工具中的 `available=8`，而不是编造补发结果。
 
 ## 3. 先不调用模型，测试工具
 
-LangChain 装饰器将 Python 函数包装为工具对象，可以单独测试其输入输出。不需要每次为一个函数单元测试而付模型推理费用。
+LangChain 装饰器将函数包装为工具对象，生成模型可读的 Schema。建议将鉴权、数据库查询、业务规则拆成独立领域函数，再由工具适配器调用。类比 Spring Boot：Controller 不是鉴权的唯一边界，Service 本身也要校验数据访问权限。这里的 `ToolRuntime` 像框架注入的可信请求上下文，而不是模型输入 DTO。
 
 ```python
 # 在 agent.py 中构造 agent 之前临时执行；
-# 不需要模型就能运行这两条断言
-assert get_order.invoke({"order_id": "O100"})["sku"] == "KB01"
+# 不需要模型或密钥就能运行这四条断言
+assert lookup_authorized_order("C01", "O100")["sku"] == "KB01"
+assert lookup_authorized_order("C02", "O100") == {"error": "订单不可见"}
 assert get_stock.invoke({"sku": "UNKNOWN"}) == {"error": "未知商品"}
+assert "runtime" not in get_order.tool_call_schema.model_json_schema()["properties"]
 ```
 
-## 4. 为什么不把所有历史数据都给模型？
+## 4. 观察状态和真正的工具调用
 
-每次模型调用都需要上下文窗口，保留工具回执与关键状态有助于下一步决策，但无限追加消息会增加成本、延迟和干扰。保留业务所需字段，裁剪无关信息，并在后文引入短期 checkpoint 和长时存储。
+此处的 `messages` 是整个运行的图状态，不只是用户和助手的聊天文本。通过 tool_calls 中的 ID 和 ToolMessage 的 tool_call_id 对应每次函数请求及结果。若要在页面中显示「查询订单中」等进度，可将原来的 invoke 替换成流式更新（注意不要同时保留两次调用而重复查询）：
+
+```python
+for update in agent.stream(
+    {"messages": [{"role": "user", "content": "订单O100有库存吗"}]},
+    stream_mode="updates",
+    config={"recursion_limit": 12},
+    context=Context(user_id="C01"),
+):
+    print(update)  # 教学数据；实际服务不要直接输出完整状态
+```
+
+`updates` 用于观察图节点更新，`messages` 模式用于模型 token 流。不能把正在生成的工具参数片段当作完整 JSON 直接执行。托管框架并未免除开发者的验证、超时和权限责任；需限制实际调用次数及费用。关于跨轮次状态与裁剪方法，参见 [RAG 与记忆](/blog/agent-development/rag-memory)。
+
+若一个新 HTTP 请求没有 checkpointer，也没有显式携带历史，它不会自动看到之前的消息。
 
 ## 5. 常见疑问
 
@@ -104,6 +131,6 @@ assert get_stock.invoke({"sku": "UNKNOWN"}) == {"error": "未知商品"}
 - `invoke` 返回什么？通常是 Agent 完成后整个状态，其中 `messages` 包括人类消息、模型消息、工具消息。
 - `recursion_limit` 是否等于最大模型请求次数？不是，它限制图执行步数。线上还须单独限制模型请求与业务工具执行次数。
 
-该示例根据官方接口编写，外部模型必须由读者用自己的账户验证。真实项目要记录经集成测试通过的依赖版本并使用锁文件。
+离线验证使用 LangChain 1.7.1、LangGraph 1.3.6 和确定性的模拟聊天模型，实测两次真实框架工具执行、Runtime Context 黄金路径及越权拒绝、Schema 隔离和流式节点更新。真实模型输出仍需用读者自己的账户验证，不把模拟输出当成真实模型效果。
 
-参考：[Agents](https://docs.langchain.com/oss/python/langchain/agents)、[Tools](https://docs.langchain.com/oss/python/langchain/tools)、[Messages](https://docs.langchain.com/oss/python/langchain/messages)。
+参考：[Runtime](https://docs.langchain.com/oss/python/langchain/runtime)、[Agents](https://docs.langchain.com/oss/python/langchain/agents)、[Tools](https://docs.langchain.com/oss/python/langchain/tools)、[Messages](https://docs.langchain.com/oss/python/langchain/messages)。

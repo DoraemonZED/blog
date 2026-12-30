@@ -1,7 +1,7 @@
 ---
 title: "LangGraph：用状态图实现意图路由、订单查询和审核流程"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:32:52Z"
+updatedAt: "2026-12-30T05:19:08Z"
 author: "Admin"
 summary: "从无模型调用的可测试工作流理解 State、Node、Edge、条件边与持久化审核。"
 tags: "LangGraph,工作流,状态机,人工审核"
@@ -124,10 +124,49 @@ print(result)
 
 `InMemorySaver` 仅用于同进程演示，进程关闭状态即丢失。生产环境使用适合部署的持久化 checkpointer，客户端恢复流程时必须先认证并校验审批者权限。恢复可能从节点的起点重跑，因此不能把非幂等副作用随意放在 interrupt 之前。
 
-## 4. 与多 Agent 的关系
+## 4. 并行分支与状态合并
 
-可以将订单 Agent 和政策 Agent 分别作为图节点，但节点不一定是 Agent，图也不一定需要模型。需要并行时，先确保输入独立、输出可合并，再做 fan-out/fan-in；有依赖的节点必须顺序执行。
+前面的 `classify` 只选中一个分支，因此无需并行。若需要对已经授权的同一订单并行读取物流和售后规则，再汇总，两者的输入必须独立。新建 `parallel.py`：
 
-验证方式：运行两个文件，观察意图分支与人工恢复；这里没有真实订单和退款系统，真实持久化与权限需要集成测试。
+```python
+import operator
+from typing import Annotated, TypedDict
+from langgraph.graph import StateGraph, START, END
+
+class ParallelState(TypedDict, total=False):
+    order_id: str
+    evidence: Annotated[list[str], operator.add]
+    answer: str
+
+def logistics(s: ParallelState):
+    return {"evidence": ["物流：延迟"]}  # 教学工具
+
+def policy(s: ParallelState):
+    return {"evidence": ["P3：延迟需人工核查"]}
+
+def combine(s: ParallelState):
+    return {"answer": "；".join(sorted(s["evidence"]))}
+
+g = StateGraph(ParallelState)
+g.add_node("logistics", logistics)
+g.add_node("policy", policy)
+g.add_node("combine", combine)
+g.add_edge(START, "logistics")
+g.add_edge(START, "policy")
+g.add_edge(["logistics", "policy"], "combine")
+g.add_edge("combine", END)
+parallel = g.compile()
+out = parallel.invoke({"order_id": "O100", "evidence": []})
+assert set(out["evidence"]) == {"物流：延迟", "P3：延迟需人工核查"}
+print(out["answer"])
+```
+
+这里 `evidence` 的 reducer 将并行节点返回的列表合并；若没有合并策略，两个分支同时写同一个普通字段会产生冲突。不要把返还结果的自然执行次序当成业务顺序。如果政策查询必须使用物流结果，就应使用 `logistics → policy` 串行边。动态子任务数量可采用 Send；若节点同时更新状态并决定下个节点，可用 Command。普通固定边与条件边已足以覆盖许多需求。
+
+## 5. 与多 Agent 的关系
+
+可以将订单 Agent 和政策 Agent 分别作为图节点，但节点不一定是 Agent，图也不一定需要模型。需要并行时，先确保输入独立、输出可合并，再做 fan-out/fan-in；有依赖的节点必须顺序执行。详细的角色隔离和 supervisor-worker 例子见 [Agent 架构](/blog/agent-development/agent-loop)。
+
+验证：LangGraph 1.3.6 下三个文件均实际运行，通过意图分支、人工恢复和并行合并断言。这里没有真实订单或退款系统；生产持久化、权限必须另外验证。
 
 参考：[Graph API 构建检查清单](https://docs.langchain.com/oss/python/langgraph/use-graph-api)、[Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)、[Persistence](https://docs.langchain.com/oss/python/langgraph/persistence)。

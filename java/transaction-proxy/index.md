@@ -1,7 +1,7 @@
 ---
 title: "为什么 @Transactional 有时会失效？从代理、回滚到传播行为"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:36:51Z"
+updatedAt: "2026-12-30T05:17:40Z"
 author: "Admin"
 summary: "用订单和库存的本地事务案例理解 Spring AOP 自调用、异常回滚、事务传播及测试。"
 tags: "Java,Spring Boot,事务,AOP,数据库"
@@ -20,6 +20,23 @@ Spring 容器识别带事务注解的 Bean，并通过代理拦截匹配的方�
 ![事务代理执行顺序](./layers.svg)
 
 成功返回时尝试提交；抛出符合回滚规则的异常时回滚。默认一般对 RuntimeException 和 Error 回滚，而不对普通 checked exception 回滚（项目可能自定义规则）。如果业务需要所有 Exception 回滚，显式声明 rollbackFor。
+
+在同一数据源下，可以将默认拦截流程理解为如下简化伪代码（不是 Spring 源码）：
+
+```text
+getTransaction(传播、隔离、超时、只读等属性)
+try:
+  调用真实业务方法
+catch error:
+  按异常规则决定回滚，或尝试提交
+  将异常继续抛给调用者
+正常返回后:
+  尝试提交事务（若已 rollback-only，则按规则回滚）
+```
+
+事务管理器负责决定是开启新的数据库事务、加入已有事务还是暂停当前事务，并在结束时恢复线程资源。对于本地 JDBC，在拥有新事务的范围结束时才真正 commit/rollback；加入已有事务的内部业务方法正常返回，并不代表数据库已经提交。
+
+隔离级别（例如 READ_COMMITTED）控制并发事务能看见哪些数据；传播行为决定内外层使用同一个事务还是另一个事务。readOnly 通常是资源/驱动或 ORM 的优化提示，不等于绝对禁止写入；timeout 也不是必定能停止所有 Java 代码的定时器。
 
 ## 2. 最小案例：下单和减库存
 
@@ -116,7 +133,19 @@ class OrderWriter {
 }
 ```
 
-不要用 new OrderWriter() 绕开 Spring 管理。为了避开代理类型和可见性的细节，通常选非 final 的 public 业务方法，并通过注入的 Bean 调用。
+不要用 new OrderWriter() 绕开 Spring 管理。默认代理可以是 JDK 接口代理，也可以是类代理，具体由配置和 Bean 类型决定。JDK 接口代理依靠接口调用；类代理通过生成子类拦截方法，private、final 或无法覆盖的方法不能像普通可覆盖方法那样拦截。因此跨代理调用、非 final 的 public 业务方法通常是可靠且易理解的做法。
+
+异常也要从事务边界看，而不是从日志看：
+
+| 事务方法实际发生的事 | 默认结果（普通 JDBC 情况） |
+|---|---|
+| 写入后抛出 RuntimeException 到代理 | 回滚 |
+| 写入后抛出 IOException 等 checked exception 到代理 | 默认尝试提交，除非配置 rollbackFor |
+| 在同一个事务方法内捕获异常并正常返回 | 通常尝试提交，但若资源或事务已标记 rollback-only 仍会回滚 |
+| 返回 error 对象或 false | 不是异常，默认仍尝试提交 |
+| 外部代码捕获已经越过代理的异常 | 该方法的事务处理已由代理决定 |
+
+如果业务明确认为当前事务失败，就抛出符合回滚规则的异常；确需正常返回而回滚时，可以用编程式事务或显式设置 rollback-only，而不是指望 Spring 理解返回值的业务含义。
 
 ## 4. 传播行为是什么意思
 
@@ -136,6 +165,100 @@ NESTED 需要事务管理器和底层资源支持保存点，不应假定所有 
 
 若内层 REQUIRED 代理调用失败并设置 rollback-only，即使外层捕获异常、正常返回，最终事务仍可能出现 UnexpectedRollbackException。捕获异常不能自动清除已经标记的回滚状态。
 
+### 用可观察的三行记录理解三个常用传播行为
+
+假设一次订单操作包括「外层开始 → 内层写操作 → 外层结束」，为了看清物理事务边界，使用独立的教学表，不涉及真实审计记录。
+
+```sql
+create table tx_demo (
+  label varchar(30) primary key
+);
+```
+
+先定义被外层 Bean 注入的 InnerWork。三个 public 方法通过独立代理调用，调用同一个内部写操作；`fail` 控制是否抛出异常：
+
+```java
+@Service
+public class InnerWork {
+    private final JdbcTemplate jdbc;
+    public InnerWork(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void required(boolean fail) { write(fail); }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void independent(boolean fail) { write(fail); }
+
+    @Transactional(propagation = Propagation.NESTED)
+    public void nested(boolean fail) { write(fail); }
+
+    private void write(boolean fail) {
+        jdbc.update("insert into tx_demo(label) values (?)", "inner");
+        if (fail) throw new IllegalStateException("inner failed");
+    }
+}
+```
+
+定义外层 Bean（使用 Spring 的 `org.springframework.transaction.annotation.Propagation` 和 `Transactional`）：
+
+```java
+@Service
+public class OuterWork {
+    private final JdbcTemplate jdbc;
+    private final InnerWork inner;
+
+    public OuterWork(JdbcTemplate jdbc, InnerWork inner) {
+        this.jdbc = jdbc;
+        this.inner = inner;
+    }
+
+    @Transactional
+    public void run(String mode, boolean innerFail, boolean outerFail) {
+        jdbc.update("insert into tx_demo(label) values (?)", "outer-before");
+        try {
+            switch (mode) {
+                case "required" -> inner.required(innerFail);
+                case "independent" -> inner.independent(innerFail);
+                case "nested" -> inner.nested(innerFail);
+                default -> throw new IllegalArgumentException("bad mode");
+            }
+        } catch (IllegalStateException e) {
+            // 仅为了观察传播行为，故意捕获内层异常
+        }
+        jdbc.update("insert into tx_demo(label) values (?)", "outer-after");
+        if (outerFail) throw new IllegalStateException("outer failed");
+    }
+}
+```
+
+使用 DataSourceTransactionManager（支持 JDBC savepoint），确保每次实验前清空 tx_demo 表且调用者不带外层测试事务。每种模式执行两组对照：
+
+![三种传播行为的事务边界](./propagation.svg)
+
+| 模式 | 内层失败、外层尝试正常提交 | 内层成功、外层随后失败 |
+|---|---|---|
+| REQUIRED | 整体回滚，0 行；外层提交时抛 UnexpectedRollbackException | 整体回滚，0 行 |
+| REQUIRES_NEW | 内层独立回滚，外层两行成功 | 内层已独立提交，保留 inner 一行 |
+| NESTED | 内层回滚到保存点，外层两行成功 | 仍是同一个物理事务，整体回滚，0 行 |
+
+这里 NESTED 和 REQUIRES_NEW 在第一种情况下结果相同，但在外层失败时完全不同。后者的内层已经提交，外层看见失败也不能回滚其独立事务。比如记录一次独立审计事件有时适合 REQUIRES_NEW；但库存扣减必须与订单保持业务一致时，绝不能误用它把同一原子操作拆成两个独立事务。
+
+程序使用上述常见 JDBC 事务配置进行实验。数据库若主动终止整个事务，或者选择不同事务管理器，行为可能不同。先明确业务提交边界，再决定传播枚举。
+
+### 不适合注解时：TransactionTemplate
+
+某些循环或工作流希望每一批数据控制一个事务，不能靠同一个对象内部方法上的注解创建新的事务边界。可以将实际需要原子的代码放入编程式模板：
+
+```java
+// template 为注入的 TransactionTemplate，默认使用 REQUIRED
+int updated = template.execute(status ->
+    jdbc.update("update stock set quantity = quantity - 1 " +
+        "where product_id = ? and quantity > 0", 10L)
+);
+```
+
+如果需求是未更新就回滚多步写入，应在回调内部抛异常或调用 status.setRollbackOnly()。模板不是自动 REQUIRES_NEW，只有显式配置对应传播行为且事务管理器支持时才是独立事务。
+
 ## 5. 用测试验证，不要只看有没有报错
 
 下面是针对第二节完整 OrderService 的核心断言。SpringBootTest 测试中注入 orderService 和 jdbc，执行测试前初始化上述表。这个测试方法本身不要标记 Transactional，否则测试事务可能遮住业务方法的真实提交效果。
@@ -153,17 +276,18 @@ void orderRollsBackWhenStockIsEmpty() {
 }
 ```
 
-实际项目中用独立测试数据库或容器初始化数据，不依赖其他测试执行顺序。本文下单方法已经在 JDK 21、Spring Framework 6.2.6 与 H2 2.3.232 上通过代理调用的提交与回滚断言。
+实际项目中用独立测试数据库或容器初始化数据，不依赖其他测试执行顺序。本文下单方法已经在 JDK 21、Spring Framework 6.2.6 与 H2 2.3.232 上通过代理调用的提交与回滚断言。第四节也已经在相同环境通过三类传播、两种失败方向的六组实测，均与对照表一致。测试断言数据行与最终异常类型，而不仅仅是打印当前有没有事务。
 
 ## 6. 排查清单
 
 - 调用对象是否由 Spring 容器管理，调用是否穿过代理？
 - 异常有没有被提前吞掉？回滚规则是否匹配实际异常？
 - JDBC 或 ORM 使用的是不是当前事务管理器所管理的数据源？
-- 是否在另一个线程、@Async 方法或远程 Feign 调用中执行？默认线程绑定事务不会自动跨这些边界。
+- 是否在另一个线程、@Async 方法或远程 Feign 调用中执行？默认线程绑定事务不会自动跨这些边界。异步 Bean 可开启自己的事务，但不能共享原调用方本地 JDBC 事务；跨服务参考 [Outbox 与 Kafka](/blog/java/outbox-kafka)。
 - 是否把网络请求放在事务里造成长时间持锁？尽量缩短本地事务；跨服务一致性通过业务协议、可靠消息等方案处理。
 
 ## 官方参考
 
 - [Spring Framework：@Transactional](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html)
 - [Spring Framework：事务传播](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html)
+- [Spring Framework：编程式事务](https://docs.spring.io/spring-framework/reference/data-access/transaction/programmatic.html)

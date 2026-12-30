@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 930 395" role="img" aria-labelledby="title desc">
+ <title id="title">事务传播对照：内层成功，外层随后失败</title>
+ <desc id="desc">REQUIRED和NESTED都和外层共享物理事务，所以外层回滚时内层写入也消失；REQUIRES_NEW内层独立提交，外层失败不撤销它。</desc>
+ <rect x="1" y="1" width="928" height="393" rx="20" fill="#f8fafc" stroke="#cbd5e1"/>
+ <g font-family="system-ui, PingFang SC, Microsoft YaHei, sans-serif" text-anchor="middle">
+  <text x="465" y="38" font-size="23" font-weight="700" fill="#172554">内层写入成功，外层随后抛异常</text>
+  <g transform="translate(22 64)">
+   <rect width="282" height="266" rx="14" fill="#ffffff" stroke="#cbd5e1"/>
+   <text x="141" y="29" font-size="19" font-weight="700" fill="#172554">REQUIRED</text>
+   <rect x="16" y="48" width="250" height="170" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-dasharray="6 4"/>
+   <text x="141" y="71" font-size="14" fill="#075985">物理事务 T1</text>
+   <rect x="36" y="83" width="210" height="34" rx="6" fill="#bae6fd"/><text x="141" y="105" fill="#0c4a6e" font-size="14">outer-before</text>
+   <rect x="36" y="126" width="210" height="34" rx="6" fill="#c7d2fe"/><text x="141" y="148" fill="#3730a3" font-size="14">inner · 加入 T1</text>
+   <rect x="36" y="170" width="210" height="34" rx="6" fill="#fee2e2"/><text x="141" y="192" fill="#991b1b" font-size="14">outer-after → 整体回滚</text>
+   <text x="141" y="247" fill="#b91c1c" font-size="15" font-weight="700">最终保留 0 行</text>
+  </g>
+  <g transform="translate(324 64)">
+   <rect width="282" height="266" rx="14" fill="#ffffff" stroke="#cbd5e1"/>
+   <text x="141" y="29" font-size="19" font-weight="700" fill="#172554">REQUIRES_NEW</text>
+   <rect x="16" y="48" width="250" height="170" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-dasharray="6 4"/>
+   <text x="141" y="71" font-size="14" fill="#075985">外层 T1（中间暂停）</text>
+   <rect x="36" y="83" width="210" height="34" rx="6" fill="#bae6fd"/><text x="141" y="105" fill="#0c4a6e" font-size="14">outer-before</text>
+   <rect x="30" y="124" width="222" height="39" rx="6" fill="#d1fae5" stroke="#047857" stroke-width="2"/><text x="141" y="148" fill="#065f46" font-size="14">inner · 独立 T2 提交</text>
+   <rect x="36" y="170" width="210" height="34" rx="6" fill="#fee2e2"/><text x="141" y="192" fill="#991b1b" font-size="14">outer-after → T1 回滚</text>
+   <text x="141" y="247" fill="#047857" font-size="15" font-weight="700">最终保留 inner 1 行</text>
+  </g>
+  <g transform="translate(626 64)">
+   <rect width="282" height="266" rx="14" fill="#ffffff" stroke="#cbd5e1"/>
+   <text x="141" y="29" font-size="19" font-weight="700" fill="#172554">NESTED</text>
+   <rect x="16" y="48" width="250" height="170" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-dasharray="6 4"/>
+   <text x="141" y="71" font-size="14" fill="#075985">物理事务 T1</text>
+   <rect x="36" y="83" width="210" height="34" rx="6" fill="#bae6fd"/><text x="141" y="105" fill="#0c4a6e" font-size="14">outer-before</text>
+   <rect x="36" y="126" width="210" height="34" rx="6" fill="#fef3c7" stroke="#d97706" stroke-dasharray="4 3"/><text x="141" y="148" fill="#92400e" font-size="14">inner · T1 内保存点</text>
+   <rect x="36" y="170" width="210" height="34" rx="6" fill="#fee2e2"/><text x="141" y="192" fill="#991b1b" font-size="14">outer-after → T1 回滚</text>
+   <text x="141" y="247" fill="#b91c1c" font-size="15" font-weight="700">最终保留 0 行</text>
+  </g>
+  <text x="465" y="364" font-size="16" fill="#475569">关键：保存点只能局部回滚，不能在外层结束前独立提交。</text>
+ </g>
+</svg>

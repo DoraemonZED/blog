@@ -1,7 +1,7 @@
 ---
 title: "01｜从单体到微服务：Maven 多模块、服务边界与最小 HTTP 系统"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:35:00Z"
+updatedAt: "2026-12-30T05:15:00Z"
 author: "Admin"
 summary: "区分 Maven 模块与可运行微服务，搭建订单和库存两个独立的 Spring Boot 应用。"
 tags: "Java,Spring Boot,Maven,微服务"
@@ -190,6 +190,8 @@ curl http://localhost:8081/orders/42
 ## 5. 边界约束
 
 订单服务只能调用库存服务接口，不能依赖库存实体和 Mapper 直接连库存业务库。公共包宜限制在稳定协议、错误格式、通用观察或安全基础设施。真实订单写入的一致性问题见 [Outbox 与 Kafka](/blog/java/outbox-kafka)。
+
+**从单体迁移的检查点**：先拆清业务包与数据所有权，在原进程内用接口隔离，再按需要提取独立服务。原来的本地 Java 调用一旦改成 HTTP，就新增序列化、网络超时、版本兼容和失败处理问题；不要用跨服务共享实体、直接读写对方数据库的方式掩盖分布式边界。具体构建和依赖传播可参见 [Maven Reactor](/blog/java/maven-reactor)。
 
 [返回学习路线](/blog/java/microservice-guide)
 

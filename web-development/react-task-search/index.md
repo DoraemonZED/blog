@@ -1,7 +1,7 @@
 ---
 title: "React 实战｜状态快照、Hook 与搜索竞态"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:38:58Z"
+updatedAt: "2026-12-30T05:18:14Z"
 author: "Admin"
 summary: "从 React 的渲染机制出发，用可筛选的任务列表掌握函数式更新、受控输入、Effect 和网络请求竞态。"
 tags: "React,Hooks,TypeScript,前端实战"
@@ -39,6 +39,30 @@ setCount(n => n + 1)
 ```
 
 同理，更新数组不要直接修改现有状态对象再传回同一个引用。用 `map`、`filter` 或展开语法构造新值，使状态变化具备明确的引用语义。
+
+### 闭包会记住某次渲染，而非自动跟随最新状态
+
+每次渲染都会创建新的事件处理函数，旧函数捕获旧快照。下面两个按钮都等待 1 秒再增加计数。当你在一秒之内连续点击同一个按钮，区别尤其明显：
+
+```tsx
+import { useState } from 'react'
+export function DelayedCounter() {
+  const [count, setCount] = useState(0)
+  return <>
+    <p>{count}</p>
+    <button onClick={() => setTimeout(() => setCount(count + 1), 1000)}>
+      使用捕获的 count
+    </button>
+    <button onClick={() => setTimeout(() => setCount(c => c + 1), 1000)}>
+      使用待更新的 count
+    </button>
+  </>
+}
+```
+
+第一个按钮的多个定时器可能拿到相同的旧 count，第二个按钮把更新函数交给 React，连续更新不会依赖旧快照。这个定时器只为演示闭包，长期订阅、持续定时器应该放到带清理的 Effect。
+
+React 的 render 阶段负责计算，commit 阶段才把必要变化写入真实 DOM。在并发渲染等场景中，计算可能被放弃或重新执行，因此不要直接在组件函数中发送 POST、写本地存储或注册永久监听。
 
 ## 2. 创建可搜索的任务列表
 
@@ -118,6 +142,28 @@ export default function App() {
 
 列表筛选和剩余数量都是由 tasks 与 keyword 算出来的，因此不需要 `useEffect` 和额外的 state。若计算量确实过大，应该先用性能分析确认瓶颈，再考虑 `useMemo` 或列表虚拟化。
 
+### 受控输入和非受控输入
+
+本例 `value={title}` 搭配 onChange，是受控输入：React 的 state 作为值来源。若只需要表单提交时读取内容，可以选择 DOM 管理即时值，并用 FormData 取得表单值。
+
+```tsx
+import type { FormEvent } from 'react'
+export function UncontrolledForm() {
+  function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const data = new FormData(e.currentTarget)
+    const title = String(data.get('title') ?? '').trim()
+    if (title) console.log(title)
+  }
+  return <form onSubmit={submit}>
+    <input name="title" defaultValue="" />
+    <button>提交</button>
+  </form>
+}
+```
+
+实时搜索、校验和禁用按钮经常适合受控输入；简单表单可选择非受控输入。不要让同一个输入框在组件生命周期里从 undefined 的 value 切换为明确字符串，否则可能在两种模式间切换并触发警告。
+
 ## 3. Hook 怎么选
 
 | Hook | 应用场景 | 不宜用来做什么 |
@@ -130,9 +176,32 @@ export default function App() {
 
 Hook 必须在组件或自定义 Hook 的顶层按固定顺序调用；不要放进 if、for 或事件回调。
 
+### Effect 的依赖数组不是选择执行时机的开关
+
+当 Effect 读取当前 props、state 或组件体中的响应式变量时，依赖列表需要如实反映这些值。React 在依赖值改变后先执行上一轮清理，再建立新的同步过程。
+
+```tsx
+import { useEffect } from 'react'
+
+export function TaskHints({ keyword }: { keyword: string }) {
+  useEffect(() => {
+    function handleResize() {
+      console.log('当前搜索：', keyword)
+    }
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [keyword])
+  return null
+}
+```
+
+若把依赖改成空数组，resize 监听可能始终读取初次渲染的 keyword，这就是 stale closure。依赖中加入每次渲染都新建的对象也可能让 Effect 无意义地反复执行；不需要在外部复用的对象可直接在 Effect 内构造，再依赖组成该对象的基本值。不要用关闭 lint 规则的方法掩盖真实依赖。
+
 ## 4. 远程搜索：为什么会出现旧数据覆盖
 
 假设用户依次输入 A、AB，两次请求并发发送。AB 先返回，A 后返回。如果每次完成都直接 setTasks，最终就会显示 A 的结果。
+
+![搜索竞态：旧请求晚返回时只允许当前请求影响界面](./race.svg)
 
 把网络逻辑提取到 `src/useTaskSearch.ts`。后端使用 [NestJS 任务 API](/blog/web-development/nest-task-api)，本地 Vite 代理配置也在该篇。
 
@@ -181,7 +250,30 @@ export function useTaskSearch(keyword: string): SearchState {
 }
 ```
 
-在 App 中可读取 `const result = useTaskSearch(keyword)`，根据 status 分支渲染加载中、任务数组或错误。这个 Hook 是网络搜索的独立改造示例，不要把此前本地任务数组直接覆写成服务器返回值而忘了同步增删改。注意防抖期间保留上次结果是当前实现的有意行为，如果产品需要立即清除旧结果，可根据请求关键词记录身份并切换加载态。
+先在 `src/RemoteTasks.tsx` 中独立使用这个 Hook，避免在还没有接入写入接口时误将远程结果当作可任意修改的本地数组。
+
+```tsx
+import { useState } from 'react'
+import { useTaskSearch } from './useTaskSearch'
+
+export default function RemoteTasks() {
+  const [keyword, setKeyword] = useState('')
+  const result = useTaskSearch(keyword)
+  return <main>
+    <input value={keyword} onChange={e => setKeyword(e.target.value)}
+      placeholder="远程搜索" />
+    {result.status === 'loading' && <p>加载中…</p>}
+    {result.status === 'error' && <p role="alert">{result.message}</p>}
+    {result.status === 'success' && (
+      result.tasks.length === 0
+        ? <p>没有匹配结果</p>
+        : <ul>{result.tasks.map(t => <li key={t.id}>{t.title}</li>)}</ul>
+    )}
+  </main>
+}
+```
+
+将 App 临时改为渲染 RemoteTasks，再启动前后端共同验证。防抖期间保留上次结果是此实现的有意行为；若产品要求立即清空旧结果，应把结果与请求关键词绑定，根据当前关键词选择显示状态。
 
 开发环境的 Strict Mode 可能主动多执行一次 Effect 的建立与清理，用于发现生命周期问题。正确方法不是用 ref 阻止重复执行，而是确保清理能取消定时器、订阅以及无效请求。
 
@@ -202,4 +294,4 @@ export function useTaskSearch(keyword: string): SearchState {
 4. 在列表中间删除一项，验证 key 稳定。
 5. 执行 `npm run build`。
 
-参考：[State as a Snapshot](https://react.dev/learn/state-as-a-snapshot)、[Synchronizing with Effects](https://react.dev/learn/synchronizing-with-effects)、[You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect)。
+参考：[State as a Snapshot](https://react.dev/learn/state-as-a-snapshot)、[Synchronizing with Effects](https://react.dev/learn/synchronizing-with-effects)、[You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect)、[Lifecycle of Reactive Effects](https://react.dev/learn/lifecycle-of-reactive-effects)、[Sharing State Between Components](https://react.dev/learn/sharing-state-between-components)。

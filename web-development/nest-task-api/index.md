@@ -1,7 +1,7 @@
 ---
 title: "NestJS 实战｜从 Controller 到可验证的 REST API"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:38:58Z"
+updatedAt: "2026-12-30T05:18:14Z"
 author: "Admin"
 summary: "构建带 DTO 验证、依赖注入、错误处理和明确 HTTP 语义的任务接口，连接 Vue 与 React。"
 tags: "NestJS,TypeScript,REST API,依赖注入"
@@ -44,21 +44,31 @@ cd task-api
 npm install class-validator class-transformer
 ```
 
-在 `src/main.ts` 中全局启用 ValidationPipe：
+将全局前缀和校验规则单独放到 `src/app-config.ts`，后续启动代码与端到端测试共同使用，避免测试环境漏掉真实配置：
 
 ```ts
-import { NestFactory } from '@nestjs/core'
-import { ValidationPipe } from '@nestjs/common'
-import { AppModule } from './app.module'
+import { type INestApplication, ValidationPipe } from '@nestjs/common'
 
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule)
+export function configureApp(app: INestApplication): void {
   app.setGlobalPrefix('api')
   app.useGlobalPipes(new ValidationPipe({
     transform: true,
     whitelist: true,
     forbidNonWhitelisted: true,
   }))
+}
+```
+
+`src/main.ts`：
+
+```ts
+import { NestFactory } from '@nestjs/core'
+import { AppModule } from './app.module'
+import { configureApp } from './app-config'
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule)
+  configureApp(app)
   await app.listen(3000, '127.0.0.1')
 }
 bootstrap()
@@ -178,7 +188,7 @@ export class TasksController {
 ```
 
 ```ts
-// src/app.module.ts（替换脚手架生成的内容）
+// src/tasks.module.ts
 import { Module } from '@nestjs/common'
 import { TasksController } from './tasks.controller'
 import { TasksService } from './tasks.service'
@@ -187,10 +197,36 @@ import { TasksService } from './tasks.service'
   controllers: [TasksController],
   providers: [TasksService],
 })
+export class TasksModule {}
+```
+
+```ts
+// src/app.module.ts（替换脚手架生成的内容）
+import { Module } from '@nestjs/common'
+import { TasksModule } from './tasks.module'
+
+@Module({ imports: [TasksModule] })
 export class AppModule {}
 ```
 
-Controller 的构造器参数让 Nest IoC 容器负责创建并注入 TasksService。默认 scope 下 Provider 在应用内共享实例，但跨进程不会自动共享实例或数据。
+Controller 的构造器参数让 Nest IoC 容器负责创建并注入 TasksService。模块声明了能力的边界：如果 UserModule 也要调用 TasksService，应由 TasksModule 的 exports 导出服务，再在 UserModule 的 imports 引入 TasksModule，而不是在两个模块里独立注册同一个 Service。
+
+默认 singleton scope 下 Provider 由应用共享；request scope 随一次请求创建，可能使依赖它的组件也进入 request scope；transient scope 为消费者提供独立实例。任务清单选择默认单例，因为它负责共享内存数据，但不同应用进程间并不会共享状态。
+
+### 请求到底依次经过什么？
+
+![NestJS 请求与响应生命周期](./lifecycle.svg)
+
+| 机制 | 典型用途 |
+| --- | --- |
+| Middleware | 原始 HTTP 处理、请求 ID |
+| Guard | 根据上下文决定是否允许继续（认证、授权） |
+| Interceptor | 执行前后的耗时观测、结果包装 |
+| Pipe | 参数类型转换与 DTO 校验 |
+| Controller / Service | HTTP 适配与业务规则 |
+| Filter | 处理未捕获异常并生成错误响应 |
+
+对一次失败的 POST 而言，DTO 校验位于 Guard 与 Interceptor 的进入阶段之后、Controller 执行之前。若 Pipe 拒绝非法标题，Service 不应收到调用。Interceptor 的正常结果返回按反向顺序经过相应的包装层，未捕获的异常进入适用的 Exception Filter；不是所有请求都会经历每一个步骤。
 
 ## 5. 验证流程
 
@@ -232,7 +268,54 @@ describe('TasksService', () => {
 })
 ```
 
-执行 `npm test -- --runInBand tasks.service.spec.ts`。再使用 Supertest 或 curl 检查 HTTP 层 DTO 验证。Service 单元测试不能证明 Guard、Pipe 已正确挂载。
+执行 `npm test -- --runInBand tasks.service.spec.ts`。Service 单元测试不能证明 Pipe 和 Controller 的真实挂载，下面再添加 HTTP 端到端测试。脚手架的 Jest 和 Supertest 依赖已存在时直接使用，否则补充相应测试依赖。
+
+替换脚手架默认的 `test/app.e2e-spec.ts`：
+
+```ts
+import type { INestApplication } from '@nestjs/common'
+import { Test } from '@nestjs/testing'
+import request from 'supertest'
+import { AppModule } from '../src/app.module'
+import { configureApp } from '../src/app-config'
+
+describe('Tasks API', () => {
+  let app: INestApplication
+  beforeEach(async () => {
+    const mod = await Test.createTestingModule({ imports: [AppModule] }).compile()
+    app = mod.createNestApplication()
+    configureApp(app)
+    await app.init()
+  })
+  afterEach(async () => { await app.close() })
+
+  it('创建、搜索、完成、删除任务', async () => {
+    const api = request(app.getHttpServer())
+    const { body } = await api.post('/api/tasks')
+      .send({ title: ' 测试接口 ' }).expect(201)
+    expect(body.title).toBe('测试接口')
+    await api.get('/api/tasks').query({ q: body.title })
+      .expect(200).expect([{ id: body.id, title: body.title, done: false }])
+    await api.patch('/api/tasks/' + body.id).send({ done: true })
+      .expect(200).expect({ id: body.id, title: body.title, done: true })
+    await api.delete('/api/tasks/' + body.id).expect(204)
+    await api.delete('/api/tasks/' + body.id).expect(404)
+  })
+
+  it('错误的输入不能进入业务层', async () => {
+    const api = request(app.getHttpServer())
+    const { body: before } = await api.get('/api/tasks').expect(200)
+    await api.post('/api/tasks').send({ title: ' ' }).expect(400)
+    await api.post('/api/tasks').send({ title: '合法', admin: true }).expect(400)
+    await api.patch('/api/tasks/1').send({ done: 'false' }).expect(400)
+    await api.delete('/api/tasks/abc').expect(400)
+    const { body: after } = await api.get('/api/tasks').expect(200)
+    expect(after).toEqual(before)
+  })
+})
+```
+
+运行 `npm run test:e2e -- --runInBand`。第二条测试同时检查状态码和数据未被改动。日后增加真实身份认证时，再为未登录、无权访问其他用户任务分别补充 401、403 或业务约定的 404 测试。
 
 ## 6. Vite 前端联调
 
@@ -260,8 +343,8 @@ server: {
 - 分页、日志与请求 ID、业务错误监控及速率限制要按场景加入。
 - 为错误信息与响应结构建立公开 API 契约，测试非法参数和越权用例。
 
-不要因为 Nest 和 Spring Boot 长得像就直接套用所有概念。比如 Guard 做上下文授权、Pipe 做验证与转换，Interceptor 适合前后置包装逻辑；这些机制有各自生命周期。
+不要因为 Nest 和 Spring Boot 长得像就直接套用所有概念。请求处理生命周期与 Spring MVC 的 Filter、拦截器、参数绑定并非简单的一一对应，实际行为以上面的 Nest 执行过程为准。
 
-参考：[NestJS Controllers](https://docs.nestjs.com/controllers)、[Providers](https://docs.nestjs.com/providers)、[Validation](https://docs.nestjs.com/techniques/validation)、[Testing](https://docs.nestjs.com/fundamentals/testing)。
+参考：[NestJS Controllers](https://docs.nestjs.com/controllers)、[Providers](https://docs.nestjs.com/providers)、[Validation](https://docs.nestjs.com/techniques/validation)、[Testing](https://docs.nestjs.com/fundamentals/testing)、[Request Lifecycle](https://docs.nestjs.com/faq/request-lifecycle)。
 
 下一站：[浏览器接口故障定位](/blog/web-development/browser-api-debugging)。

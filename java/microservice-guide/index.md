@@ -1,7 +1,7 @@
 ---
 title: "Java 微服务实战地图｜Spring Boot、Spring Cloud 与中间件选型"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:35:00Z"
+updatedAt: "2026-12-30T05:15:00Z"
 author: "Admin"
 summary: "以一个简化订单系统串起常用组件：从独立服务到注册发现、网关、Feign、消息、任务调度和生产运维。"
 tags: "Java,Spring Boot,Spring Cloud,微服务,学习路线"
@@ -24,6 +24,8 @@ tags: "Java,Spring Boot,Spring Cloud,微服务,学习路线"
 | HTTP 接口 | Spring Boot MVC | 参数校验、业务接口 |
 | 找到另一个服务 | Nacos / LoadBalancer | 实例发现与客户端选址 |
 | 外部统一入口 | Spring Cloud Gateway | 路由、鉴权 |
+| 身份与权限 | Spring Security / OIDC | 校验令牌并限制具体用户操作 |
+| 跨服务一致性 | Outbox / Saga / Seata | 设计中间态、幂等和补偿，不自动把多个数据库变成一个事务 |
 | 调用其他服务 | OpenFeign | 以 Java 接口描述 HTTP 调用 |
 | 上游变慢 / 流量突增 | Sentinel / Resilience4j | 限流、熔断、降级 |
 | 持久化 | JDBC/MyBatis/JPA | 管理本地数据库事务 |
@@ -32,6 +34,8 @@ tags: "Java,Spring Boot,Spring Cloud,微服务,学习路线"
 | 定时执行 | @Scheduled / XXL-JOB | 周期任务、调度与日志 |
 | 看见故障 | Actuator/Micrometer/OpenTelemetry | 健康、指标、链路跟踪 |
 | 部署 | Docker Compose / Kubernetes | 进程、网络、配置与滚动更新 |
+
+**启动顺序**：Nacos 和数据库先启动，再启动库存、订单与网关；Kafka、Redis、调度中心等只在进入对应练习后启动。组件故障不应假成功，例如库存查询失败和库存为零必须区分。
 
 ## 2. 学习顺序
 
@@ -75,7 +79,7 @@ tags: "Java,Spring Boot,Spring Cloud,微服务,学习路线"
 - 库存服务启动两个实例后订单服务仍然使用服务名调用。
 - 库存服务宕机，订单查询返回明确失败或未知，不谎报库存。
 - 重复消费同一个事件不会重复扣减。
-- 两个订单实例同时执行清理任务时订单最终状态正确。
+- 订单统计任务重复执行同一天时不重复累加，失败可补跑。
 - 服务日志中能通过同一个 trace ID 关联一条请求。
 
 组件越多，运行和治理成本越高。做完最小闭环，再按遇到的问题增加服务能力。

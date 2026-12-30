@@ -1,7 +1,7 @@
 ---
 title: "06｜库存扣减的并发事务：为什么先查再更新会超卖"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:35:00Z"
+updatedAt: "2026-12-30T05:15:00Z"
 author: "Admin"
 summary: "使用 PostgreSQL 与 JdbcTemplate 演示带条件的原子扣减、订单预留幂等键、本地事务和并发测试。"
 tags: "PostgreSQL,JDBC,事务,并发,库存"
@@ -33,7 +33,7 @@ CREATE TABLE reservation (
 INSERT INTO stock(sku, available) VALUES ('A100', 25);
 ```
 
-依赖：`org.springframework.boot:spring-boot-starter-jdbc`、`org.postgresql:postgresql`（runtime）、生产迁移工具 Flyway（对应 PostgreSQL 模块）。以下 SQL 放到数据库迁移脚本，或仅在教学数据库执行一次。数据源由环境变量提供 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`，不进入源码。
+依赖：`org.springframework.boot:spring-boot-starter-jdbc`、`org.postgresql:postgresql`（runtime）。用 Flyway 迁移时添加 `org.flywaydb:flyway-core` 与 `org.flywaydb:flyway-database-postgresql`，将上面 SQL 保存为 `inventory-service/src/main/resources/db/migration/V1__inventory.sql`；启动应用时 Flyway 自动迁移空库。SQL 也可手动在一次性教学数据库执行（二选一，不混用）。数据源由环境变量提供 `SPRING_DATASOURCE_URL`、`SPRING_DATASOURCE_USERNAME`、`SPRING_DATASOURCE_PASSWORD`，不进入源码。
 
 ## 2. 使用带条件的原子 UPDATE
 
@@ -103,6 +103,8 @@ public class ReservationService {
 
 `@Transactional` 通过 Spring Bean 代理触发。调用方应注入此 Bean 的 public 方法，而不是在同一个类内 new 对象或直接调用自身方法。这里没有跨服务事务。
 
+对于需要读取多行后计算的规则，可比较两种不同方案：悲观锁 `SELECT ... FOR UPDATE` 先持有相关行锁，适合事务内短操作；乐观锁在 `UPDATE ... WHERE id=? AND version=?` 成功后更新 version，适合冲突较低的场景。简单单行库存扣减优先采用带条件的原子更新。锁住数据库行的事务内不要调用可能长时间等待的远程服务。事务传播、代理失效和只读属性另见 [Spring 事务代理](/blog/java/transaction-proxy)。
+
 ## 4. 练习并发测试
 
 在测试数据库将 A100 库存设为 1。用两个不同 UUID 同时调用 reserve 各 1 件，预期一个成功，一个因不足失败，库存为 0，reservation 只新增一行。再用成功订单的同一个 UUID 和请求参数重试，预期不会再次扣减。
@@ -114,7 +116,7 @@ SELECT sku, available FROM stock WHERE sku='A100';
 SELECT order_id, sku, qty FROM reservation WHERE sku='A100';
 ```
 
-若订单状态与库存预留跨服务，不能因为这里用 `@Transactional` 就认为远程订单也会回滚。它只约束当前数据库连接所在的本地事务。下一篇将把该事务与消息事件组合起来。
+可直接使用 [第11篇的真实 PostgreSQL 并发集成测试](/blog/java/microservice-deployment) 复现两个线程；检查第二次用同一 UUID 重放时库存仍为 0。若订单状态与库存预留跨服务，不能因为这里用 `@Transactional` 就认为远程订单也会回滚。它只约束当前数据库连接所在的本地事务。下一篇将把该事务与消息事件组合起来。
 
 ## 5. 扩展设计
 

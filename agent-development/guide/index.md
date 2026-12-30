@@ -1,7 +1,7 @@
 ---
 title: "Agent 开发实战路线：从一次模型调用到可上线的客服智能体"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:32:52Z"
+updatedAt: "2026-12-30T05:19:08Z"
 author: "Admin"
 summary: "用同一个订单客服场景串起模型、工具、流程编排、知识检索、MCP 与生产评估。"
 tags: "Agent,学习路线,大模型应用"
@@ -37,7 +37,7 @@ tags: "Agent,学习路线,大模型应用"
 
 ## 3. 开发环境与学习方式
 
-建议创建一个独立 Python 3.11+ 虚拟环境。前两篇仅需要 Python 标准库；后续文章会明确安装各自所需的依赖。真实模型调用示例使用环境变量配置有工具调用能力的模型及 API Key，模型 ID 应从自己有权限使用的服务商账户中确认，不写死在仓库。调用真实模型可能产生费用。
+建议创建一个独立 Python 3.11+ 虚拟环境。前两篇的离线基础练习仅需要 Python 标准库；原生模型接口及后续实战会注明依赖。真实模型调用示例使用环境变量配置有工具调用能力的模型及 API Key，模型 ID 应从自己有权限使用的服务商账户中确认，不写死在仓库。调用真实模型可能产生费用。
 
 ```bash
 mkdir order-agent-demo
@@ -56,6 +56,6 @@ source .venv/bin/activate
 
 首先编写可靠的业务函数，再接模型；其次用普通 Agent 验证需求，确定需要状态图才使用 LangGraph；最后再考虑多 Agent、持久化和观测平台。框架不是起点，业务边界才是。
 
-> 本专题的框架示例按 2026-12-30 查阅的官方接口组织；独立代码和带第三方 SDK 的示例会分别说明验证方式。旧版教程中的 API 与本文可能不同，项目应锁定经过自己测试的版本。
+> 本专题的框架示例按 2026-12-30 查阅的官方接口组织；已在隔离环境测试 LangChain 1.7.1、LangGraph 1.3.6、MCP 2.4.1 及 OpenAI SDK 3.76.1。无密钥的模拟测试不代表真实模型效果已经验证。旧版教程中的 API 与本文可能不同，项目应锁定实际测试通过的版本。
 
 参考：[LangChain 官方 Agent 文档](https://docs.langchain.com/oss/python/langchain/agents)、[LangGraph 官方概览](https://docs.langchain.com/oss/python/langgraph/overview)、[MCP 官方文档](https://modelcontextprotocol.io/)。

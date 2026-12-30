@@ -1,7 +1,7 @@
 ---
 title: "11｜Docker Compose、集成测试与微服务上线排查清单"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:35:00Z"
+updatedAt: "2026-12-30T05:15:00Z"
 author: "Admin"
 summary: "理解容器 DNS 和端口、构建两个独立 JAR，使用 Testcontainers 验证真实数据库事务，建立可回滚的上线流程。"
 tags: "Docker,Compose,Testcontainers,Spring Boot,部署"
@@ -61,6 +61,8 @@ curl http://localhost:8081/orders/42
 
 在同一个 Compose 网络中，order 访问 `http://inventory:8082`，不是 localhost:8082。localhost 在容器中表示当前容器自身。ports 用于将容器端口映射给宿主机，容器间走服务 DNS 不必额外 publish。网关才是面向外部的入口。
 
+如果在宿主机运行 Docker Compose 中间件、IDE 启动 Java 服务，那么必须使用宿主机映射地址；若 Java 服务也进容器则使用服务名。生产只发布需要的入口端口（外部→Gateway），中间件保留私网连通。服务启动顺序不等于服务就绪顺序，Compose `depends_on` 默认只负责创建顺序；可为依赖配置真实 healthcheck、使用 `condition: service_healthy`，同时给应用保留重连退避或启动失败退出机制。依赖不能恢复时按 readiness 决定能否接收新流量。
+
 升级为前面的 Nacos 方案时，应把 Nacos 也接入共同私网或配置可达的远端 Nacos 地址。数据库、Redis、Kafka 的容器间连接同理；Kafka 还要区别 broker bind 地址与向客户端发布的 advertised.listeners，避免客户端从 bootstrap 获得无法访问的宿主或内部地址。配置中心中不要保留 IDE 的 127.0.0.1。
 
 ## 3. 使用真实数据库做集成测试
@@ -92,7 +94,7 @@ curl http://localhost:8081/orders/42
 </dependency>
 ```
 
-Boot 3.5 管理的 Testcontainers 版本线对应以上依赖和 import；最新 Testcontainers 主要版本可能变更 artifact 名称。测试仅加载库存领域 Bean，避免依赖整个注册中心；在 inventory-service 测试包下编写：
+Boot 3.5 管理的 Testcontainers 版本线对应以上依赖和 import；最新 Testcontainers 主要版本可能变更 artifact 名称。测试仅加载库存领域 Bean，避免依赖整个注册中心；在 inventory-service 测试包下编写。课前确保第06篇的 Flyway 依赖及 migration 存在；使用支持本机 Docker 的 Testcontainers 版本（由 Boot BOM 管理）。执行 `mvn -pl inventory-service -am test -Dtest=ReservationConcurrencyTest -Dsurefire.failIfNoSpecifiedTests=false` 复现。
 
 ```java
 package demo.inventory;
@@ -164,6 +166,17 @@ class ReservationConcurrencyTest {
 5. 切换流量，监测错误率与延迟。失败先恢复旧镜像；数据库有不可逆变化时不能假设代码回滚就能恢复数据，需要专门迁移和备份策略。
 
 Compose 适合单机或本地实验；真正多机调度、滚动部署、弹性能力可根据业务规模考虑 Kubernetes。不断自动拉取 latest 镜像不是可控发布。
+
+### 发布与故障的观察动作
+
+```bash
+docker compose ps
+docker compose logs --since=10m --tail=150 order
+docker compose exec order printenv SERVER_PORT
+docker stats --no-stream
+```
+
+查看服务容器内 DNS 和端口是否可达；精简 JRE 镜像不一定安装 curl/nc/getent，可在同一项目网络内启动经过认可的临时诊断容器执行诊断，而不修改生产镜像。不要在公开日志/截图中输出全部环境变量，以免泄露令牌和口令。若出现 OOMKilled，检查容器内存限制与 JVM 最大堆之间的关系，同时预留 Metaspace、线程栈与直接内存空间，不能把 Xmx 直接设为容器全部内存。
 
 ## 5. 实际故障速查表
 

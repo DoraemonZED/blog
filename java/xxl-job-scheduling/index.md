@@ -1,7 +1,7 @@
 ---
 title: "09｜XXL-JOB：把定时任务变成可管理的分布式作业"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:35:00Z"
+updatedAt: "2026-12-30T05:15:00Z"
 author: "Admin"
 summary: "从 @Scheduled 的多实例问题出发，接入 XXL-JOB 调度中心与执行器，完成可重跑的订单统计任务。"
 tags: "XXL-JOB,定时任务,Spring Boot,分布式"
@@ -28,9 +28,34 @@ XXL-JOB 将配置何时触发任务的调度中心（Admin）与实现任务的�
 
 ## 2. 启动调度中心
 
-在官方 [XXL-JOB Releases](https://github.com/xuxueli/xxl-job/releases) 选择版本，按相同标签的文档初始化 MySQL 调度库（官方脚本 `doc/db/tables_xxl_job.sql`），配置数据库连接和高强度 access token，启动 xxl-job-admin。Admin 可在本地使用独立端口 8088，避免与网关冲突。
+以 3.3.1 标签到本机独立练习项目（需 JDK 17+，本系列用 21、Maven、已启动的私有 MySQL，不使用订单的 PostgreSQL 库）：
 
-登录控制台后修改初始化密码、限制管理页面和执行器通信端口只在必要的私网范围内访问。生产应安全管理数据库凭据及 token，实施日志权限、告警与备份。
+```bash
+git clone --branch 3.3.1 --depth 1 https://github.com/xuxueli/xxl-job.git
+cd xxl-job
+# 在新的空白教学 MySQL 中初始化调度表（交互输入 DBA 密码）
+mysql -h 127.0.0.1 -u root -p < doc/db/tables_xxl_job.sql
+```
+
+建立仅能访问 xxl_job 调度库的账户。编辑本地 `xxl-job-admin/src/main/resources/application.properties` 中对应属性（不是把下面各行重复追加；实际值通过环境变量输入）：
+
+```properties
+server.port=8088
+server.address=127.0.0.1
+spring.datasource.url=jdbc:mysql://127.0.0.1:3306/xxl_job?serverTimezone=UTC
+spring.datasource.username=${XXL_DB_USER}
+spring.datasource.password=${XXL_DB_PASSWORD}
+xxl.job.accessToken=${XXL_ACCESS_TOKEN}
+```
+
+占位符引用实际环境变量。在当前终端设置数据库账号与密码环境变量、生成强随机 `XXL_ACCESS_TOKEN` 并保存至安全的本地配置，以便执行器使用同一个值。构建并启动：
+
+```bash
+mvn -pl xxl-job-admin -am clean package -DskipTests
+java -jar xxl-job-admin/target/xxl-job-admin-3.3.1.jar
+```
+
+打开 `http://127.0.0.1:8088/xxl-job-admin`；若制品名不同，用 target 中的实际可执行 JAR。按 [3.3.1 官方发布资料](https://github.com/xuxueli/xxl-job/releases/tag/3.3.1) 初始化管理员口令并立即修改默认密码。生产限制管理及执行器通信端口只在必要私网范围内开放，配置日志权限、告警与备份。8088 避免与网关冲突。
 
 ## 3. 业务服务中运行 Executor
 
@@ -84,11 +109,13 @@ class JobConfiguration {
 }
 ```
 
+本地同机练习设置 `XXL_ADMIN_URL=http://127.0.0.1:8088/xxl-job-admin`，确保与 Admin 共用相同 `XXL_ACCESS_TOKEN`，配置数据库变量后重新构建并启动订单服务。执行器 Bean 初始化时注册 Handler，并启动独立 RPC 通信端口；Admin 持续获得执行器注册信息，触发任务时按已选路由找实例，执行完成后 Executor 回调状态与日志。Admin 的调度成功不代表业务执行成功，要分别查看触发状态和执行状态。
+
 如果容器自动选择的注册 IP 无法从 Admin 访问，需要设置 `setAddress` 或 `setIp` 为正确的可达地址；端口 9999 是执行器调度通信端口，不是订单 HTTP 端口 8081。执行器注册与回调需访问 Admin，Admin 也必须能主动访问执行器。
 
 ## 4. 一个可以安全补跑的任务
 
-为订单库新增不可变的 `created_at timestamptz NOT NULL DEFAULT now()` 字段（已有订单应通过正式迁移回填真实时间，不能在历史数据上直接伪造创建时间），再创建日统计表：
+第07篇的 orders 表已经定义 `created_at`；若从之前旧版 schema 迁移，须先回填真实创建时间再设非空，不能在历史数据上直接伪造创建时间。创建日统计表：
 
 ```sql
 CREATE TABLE daily_order_count (
@@ -139,14 +166,26 @@ class OrderCountJob {
 
 1. 新建执行器，AppName 填 order-executor，使用自动注册。
 2. 新建 BEAN 模式任务，JobHandler 填 dailyOrderCount。
-3. 设置 Cron、路由（例如单实例执行）、阻塞策略和超时。Cron 时间以调度中心时区和表达式语义为准。
+3. 设置 Cron 类型（例如 `0 5 0 * * ?` 表示按调度中心时区每日 00:05），路由 FIRST 或 ROUND、阻塞 SERIAL_EXECUTION、超时 60 秒、失败重试按幂等能力设置（实验 0 次，重跑用明确日期参数）。本示例按 UTC 统计，Admin 的运行时区应设置 UTC（例如启动 `java` 时添加 `-Duser.timezone=UTC` 到 `-jar` 前），避免调度日期与统计日期不一致。
 4. 手动运行时参数指定测试日期；日志显示成功后查询 daily_order_count。
 5. 同一天再跑一次，确保总数没有不断增加；停掉 Executor 后触发任务，检查失败日志和告警。
+
+| 策略 | 含义与使用边界 |
+|---|---|
+| FIRST / ROUND | 选一个执行器；轮询可分散任务，但非全局锁 |
+| FAILOVER | 选择健康可达实例；不能判定先前业务是否已提交 |
+| SHARDING_BROADCAST | 广播到执行器，使用分片 index/total 切分工作；扩缩容要考虑分片变化 |
+| DO_NOTHING（过期策略） | 错过调度时跳过，适合可不补跑的周期任务 |
+| FIRE_ONCE_NOW | 恢复后立即补一次，不代表把遗漏的每个自然日都自动重算 |
+| SERIAL_EXECUTION（阻塞） | 同一执行器相同任务串行处理 |
+| DISCARD_LATER / COVER_EARLY | 丢弃后续触发或尝试覆盖早期任务；中断不保证已经提交的业务回滚 |
 
 分片广播适合能按分片独立处理的任务，不适合直接重复生成同一份全量统计。调度器检测到执行失败后可能重试，但第一次可能已提交业务结果；任务操作必须可安全重复。并发执行同一日统计时若数据在变化，生产还需任务租约、并发控制或规定重算时点，防止旧快照覆盖更新结果。
 
 [返回目录](/blog/java/microservice-guide)
 
 - [XXL-JOB 3.3.1 发布记录](https://github.com/xuxueli/xxl-job/releases/tag/3.3.1)
+- [3.3.1 调度数据库初始化](https://raw.githubusercontent.com/xuxueli/xxl-job/3.3.1/doc/db/tables_xxl_job.sql)
+- [3.3.1 Admin 属性文件](https://raw.githubusercontent.com/xuxueli/xxl-job/3.3.1/xxl-job-admin/src/main/resources/application.properties)
 - [同版本 Executor 配置示例](https://raw.githubusercontent.com/xuxueli/xxl-job/3.3.1/xxl-job-executor-samples/xxl-job-executor-sample-springboot/src/main/java/com/xxl/job/executor/config/XxlJobConfig.java)
 - [XXL-JOB 官方仓库](https://github.com/xuxueli/xxl-job)

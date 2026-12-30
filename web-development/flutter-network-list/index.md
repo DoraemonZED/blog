@@ -1,7 +1,7 @@
 ---
 title: "Flutter 实战｜从 Widget 树到网络列表"
 date: "2026-12-30"
-updatedAt: "2026-12-30T04:38:58Z"
+updatedAt: "2026-12-30T05:18:14Z"
 author: "Admin"
 summary: "使用 Dart 与 FutureBuilder 构建带加载、空数据、失败重试和单元测试的跨端任务列表。"
 tags: "Flutter,Dart,移动端,网络请求"
@@ -14,6 +14,16 @@ Flutter 使用 Widget 描述界面，并通过自己的渲染机制绘制 UI，�
 本篇使用公共示例接口练习展示任务列表（不上传个人数据）。重点掌握组件生命周期、异步数据和可测试的网络层。
 
 ![Flutter 数据流](./flow.svg)
+
+### Widget、Element 和 RenderObject 的关系
+
+![Flutter 组件树与约束布局](./widget-tree.svg)
+
+- Widget 是不可变的配置描述，比如 Text 的文字和样式。
+- Element 保存 Widget 在树中的身份，并关联生命周期和构建过程。
+- RenderObject 在渲染阶段执行布局、绘制与命中检测；不是每个 Widget 都对应一个独立 RenderObject。
+
+当 setState 请求更新时，Widget 可以重新创建，框架按位置、类型和 key 复用已有 Element 与 State。也因此，把列表索引当成身份容易造成具有局部状态的行在排序后错位；本例使用 ValueKey(task.id)。
 
 ## 1. 环境和项目
 
@@ -191,7 +201,48 @@ class _TasksPageState extends State<TasksPage> {
 
 StatelessWidget 表示自身不持有可变的 State；StatefulWidget 提供与 Widget 实例位置相关的 State 对象。页面调用 setState，框架调度新的 build。不要在 build 中直接创建请求，否则父组件重建可能重复发起请求。
 
-FutureBuilder 监听传入的 Future，旧 Future 被替换时不应再驱动当前快照。不过停止观察不等于取消已发出的 HTTP 请求；这里为学习版，真实项目应加入并发控制、取消机制和合适的缓存。
+FutureBuilder 监听当前 Future，旧 Future 被替换后不会再更新它的结果快照；但等待新 Future 时可能暂时保留上一份 data/error，所以按 ConnectionState 先判断加载状态。停止观察或 Future.timeout 不会自动取消底层 HTTP 请求。实际请求仍需设置超时、控制重复刷新，并按所用客户端支持的取消机制结束操作。
+
+### 为什么 ListView 放进 Column 后就报布局错误？
+
+Flutter 布局大致遵循父组件向子组件传递尺寸约束、子组件确定尺寸、父组件决定位置的流程。Scaffold 的 body 已为 ListView 提供有限空间；如果再包一层 Column，并把 ListView 作为普通子项，Column 在纵向测量时可能给出无界约束，ListView 无法决定自己的 viewport 高度。
+
+例如添加统计标题时，正确给滚动区域分配剩余高度：
+
+```dart
+// 用这个片段替换 FutureBuilder 成功分支的 return：
+return Column(
+  children: [
+    Padding(
+      padding: const EdgeInsets.all(12),
+      child: Text('共 ${tasks.length} 项'),
+    ),
+    Expanded(
+      child: ListView.builder(
+        itemCount: tasks.length,
+        itemBuilder: (context, index) {
+          final task = tasks[index];
+          return ListTile(key: ValueKey(task.id), title: Text(task.title));
+        },
+      ),
+    ),
+  ],
+);
+```
+
+不要将 Expanded 再塞到一个本身没有有限高度的纵向滚动区域。若整个页面需要标题与列表共同滚动，使用 CustomScrollView/SliverList 是更合适的后续方案。
+
+### State 生命周期和异步边界
+
+| 方法 | 职责 |
+| --- | --- |
+| initState | 初始化与当前 State 共生的 Client、Future |
+| didChangeDependencies | 初始化或更新依赖 InheritedWidget 的工作 |
+| didUpdateWidget | 同一 State 收到父组件的新配置，如用户 ID 改变时重新查询 |
+| build | 根据状态构建 Widget，不直接访问网络 |
+| dispose | 关闭 Client、订阅或定时器，释放资源 |
+
+若不用 FutureBuilder，而是自己 await 请求后写 State，await 期间用户可能离开页面，此时应检查 mounted。但 mounted 只防止卸载后的 setState，并不保证请求仍对应最新参数。当前示例选择 FutureBuilder 自动管理 Future 身份。
 
 ### 平台网络要点
 
@@ -258,4 +309,4 @@ flutter test test/task_repository_test.dart
 4. 将基地址与数据来源通过构造器注入，支持不同环境。
 5. 使用手机屏幕旋转、返回页面等场景检查请求行为。
 
-参考：[Flutter Fetch data](https://docs.flutter.dev/cookbook/networking/fetch-data)、[Networking](https://docs.flutter.dev/data-and-backend/networking)、[Flutter Mock dependencies](https://docs.flutter.dev/cookbook/testing/unit/mocking)。
+参考：[Flutter Fetch data](https://docs.flutter.dev/cookbook/networking/fetch-data)、[Networking](https://docs.flutter.dev/data-and-backend/networking)、[Flutter Mock dependencies](https://docs.flutter.dev/cookbook/testing/unit/mocking)、[Understanding constraints](https://docs.flutter.dev/ui/layout/constraints)、[FutureBuilder API](https://api.flutter.dev/flutter/widgets/FutureBuilder-class.html)、[State.didUpdateWidget](https://api.flutter.dev/flutter/widgets/State/didUpdateWidget.html)。
