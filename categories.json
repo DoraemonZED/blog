@@ -7,6 +7,13 @@
       "directoryId": "java",
       "description": "",
       "order": 0
+    },
+    {
+      "name": "MiniMind 大模型训练",
+      "slug": "minimind",
+      "directoryId": "minimind",
+      "description": "从神经网络基础到 MiniMind 训练、微调与推理部署的 63 课精讲。",
+      "order": 1
     }
   ]
 }
